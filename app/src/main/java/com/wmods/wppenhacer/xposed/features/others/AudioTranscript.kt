@@ -68,6 +68,14 @@ class AudioTranscript(
             if (TextUtils.isEmpty(apiKey)) {
                 return
             }
+        } else {
+            // Tell the on-device engine which languages to download/load. Empty
+            // set → it falls back to the device's locales.
+            runCatching {
+                LocalTranscriber.setSelectedLanguages(
+                    xprefs.getStringSet(PREF_LOCAL_LANGUAGES, emptySet()) ?: emptySet()
+                )
+            }.onFailure { log(it) }
         }
 
         val transcribeMethod = Unobfuscator.loadTranscribeMethod(classLoader)
@@ -564,6 +572,7 @@ class AudioTranscript(
         private const val PREF_AUDIO_TRANSCRIPTION = "audio_transcription"
         private const val PREF_AUTO_TRANSCRIPTION = "auto_transcription"
         private const val PREF_TRANSCRIPTION_PROVIDER = "transcription_provider"
+        private const val PREF_LOCAL_LANGUAGES = "transcription_local_languages"
         private const val PREF_GROQ_API_KEY = "groq_api_key"
         private const val PREF_ASSEMBLY_AI_KEY = "assemblyai_key"
 

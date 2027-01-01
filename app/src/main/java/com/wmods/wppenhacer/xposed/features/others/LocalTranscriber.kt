@@ -1,5 +1,6 @@
 package com.wmods.wppenhacer.xposed.features.others
 
+import android.content.res.Resources
 import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
@@ -37,22 +38,7 @@ object LocalTranscriber {
     private const val TARGET_SAMPLE_RATE = 16_000
     private const val TIMEOUT_US = 10_000L
 
-    // Recognizer models (INT4 .tzf). The native side can hold several at once and
-    // routes each voice note to the one covering its spoken language (via tinylid).
-    //   - en-ru-uk: required base model (RU WER ~5.1).
-    //   - bg-sr-hr-bs-sl-mk: optional, covers Serbian/Croatian/Bosnian/Slovenian/
-    //     Macedonian/Bulgarian; downloaded in the background so it does not block
-    //     the base model's first use.
-    // Plus the Silero VAD the native side needs for segmentation. Apache-2.0 / MIT.
     private data class AsrModel(val file: String, val url: String, val required: Boolean)
-
-    private const val MODELS_BASE =
-        "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/"
-
-    private val MODELS = listOf(
-        AsrModel("en-ru-uk.tzf", MODELS_BASE + "en-ru-uk.tzf.gz", required = true),
-        AsrModel("bg-sr-hr-bs-sl-mk.tzf", MODELS_BASE + "bg-sr-hr-bs-sl-mk.tzf.gz", required = false),
-    )
 
     private const val VAD_FILE = "silero_vad.onnx"
     // tinylid spoken-language detector. TinyASR recognizes ONE language per call
@@ -60,8 +46,62 @@ object LocalTranscriber {
     // before recognizing. Best-effort: if absent, the native side falls back to the
     // first model's first language.
     private const val TINYLID_FILE = "tinylid.bin"
-    private const val VAD_URL = MODELS_BASE + "silero_vad.onnx.gz"
-    private const val TINYLID_URL = MODELS_BASE + "tinylid.bin.gz"
+    private val VAD_URL = TinyAsrCatalog.url(VAD_FILE)
+    private val TINYLID_URL = TinyAsrCatalog.url(TINYLID_FILE)
+
+    // Recognizer models (INT4 .tzf), chosen from TinyAsrCatalog by the languages
+    // the user enabled in settings (setSelectedLanguages). The native side holds
+    // them all at once and routes each voice note to the model covering its spoken
+    // language (via tinylid). The first entry is the primary: downloaded blocking
+    // on first use; the rest are fetched in the background so they never block it.
+    // Apache-2.0 (TinyASR) / MIT (Silero VAD).
+    @Volatile
+    private var selectedLanguages: Set<String> = emptySet()
+
+    @Volatile
+    private var models: List<AsrModel> = resolveModels(emptySet())
+
+    /**
+     * Sets the languages the user wants recognized offline (any codes, e.g.
+     * {"es","ru"}; normalized to base codes). Maps them to the covering TinyASR
+     * model files; when the set changes, drops the cached engine and re-arms the
+     * background fetch so the new models download and load on the next
+     * transcription. Empty set → fall back to the device's locales.
+     */
+    fun setSelectedLanguages(codes: Set<String>) {
+        val norm = codes.map { TinyAsrCatalog.baseCode(it) }.filter { it.isNotEmpty() }.toSet()
+        synchronized(lock) {
+            val newModels = resolveModels(norm)
+            selectedLanguages = norm
+            if (newModels.map { it.file }.toSet() == models.map { it.file }.toSet()) return
+            models = newModels
+            backgroundFetchStarted = false
+            release()
+        }
+    }
+
+    /** Languages to use when the user has not chosen any: the device's locales. */
+    private fun defaultLanguages(): Set<String> {
+        val out = LinkedHashSet<String>()
+        runCatching {
+            val locales = Resources.getSystem().configuration.locales
+            for (i in 0 until locales.size()) {
+                val base = TinyAsrCatalog.baseCode(locales[i].language)
+                if (TinyAsrCatalog.CODE_TO_FILE.containsKey(base)) out.add(base)
+            }
+        }
+        if (out.isEmpty()) { out.add("en"); out.add("ru") }
+        return out
+    }
+
+    /** Map the chosen (or default) languages to the distinct model files to use. */
+    private fun resolveModels(codes: Set<String>): List<AsrModel> {
+        val effective = codes.ifEmpty { defaultLanguages() }
+        val files = LinkedHashSet<String>()
+        for (c in effective) TinyAsrCatalog.fileFor(c)?.let { files.add(it) }
+        if (files.isEmpty()) files.add("en-ru-uk.tzf")
+        return files.mapIndexed { i, f -> AsrModel(f, TinyAsrCatalog.url(f), required = i == 0) }
+    }
 
     @Volatile
     private var available = false
@@ -106,7 +146,7 @@ object LocalTranscriber {
     fun modelsReady(): Boolean {
         val dir = modelDir()
         if (!File(dir, VAD_FILE).isPresent()) return false
-        return MODELS.filter { it.required }.all { File(dir, it.file).isPresent() }
+        return models.filter { it.required }.all { File(dir, it.file).isPresent() }
     }
 
     @Volatile
@@ -124,7 +164,7 @@ object LocalTranscriber {
         try {
             val vad = File(dir, VAD_FILE)
             if (!vad.isPresent()) downloadGz(VAD_URL, vad)
-            for (m in MODELS.filter { it.required }) {
+            for (m in models.filter { it.required }) {
                 val f = File(dir, m.file)
                 if (!f.isPresent()) downloadGz(m.url, f)
             }
@@ -151,7 +191,7 @@ object LocalTranscriber {
         val jobs = buildList {
             val lid = File(dir, TINYLID_FILE)
             if (!lid.isPresent()) add(TINYLID_URL to lid)
-            for (m in MODELS.filter { !it.required }) {
+            for (m in models.filter { !it.required }) {
                 val f = File(dir, m.file)
                 if (!f.isPresent()) add(m.url to f)
             }
@@ -219,7 +259,7 @@ object LocalTranscriber {
             val dir = modelDir()
             val vad = File(dir, VAD_FILE)
             if (!vad.isPresent()) return 0L
-            val asrPaths = MODELS
+            val asrPaths = models
                 .map { File(dir, it.file) }
                 .filter { it.isPresent() }
                 .map { it.absolutePath }
