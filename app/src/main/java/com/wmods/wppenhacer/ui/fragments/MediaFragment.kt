@@ -44,7 +44,6 @@ class MediaFragment : BasePreferenceFragment() {
             key = "transcription_local_languages"
             title = getString(R.string.transcription_local_languages)
             dialogTitle = title
-            setDependency("audio_transcription")
             entries = named.map { it.second }.toTypedArray()
             entryValues = named.map { it.first }.toTypedArray()
             summaryProvider = Preference.SummaryProvider<MultiSelectListPreference> { p ->
@@ -52,6 +51,9 @@ class MediaFragment : BasePreferenceFragment() {
                 else named.filter { it.first in p.values }.joinToString(", ") { it.second }
             }
         }
+        // setDependency must run after the preference is attached to the group,
+        // otherwise resolving the "audio_transcription" key crashes the screen.
         group.addPreference(pref)
+        pref.dependency = "audio_transcription"
     }
 }
