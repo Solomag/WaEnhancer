@@ -72,5 +72,13 @@ object TinyAsrCatalog {
     /** The recognizer file covering [code], or null if TinyASR has no model for it. */
     fun fileFor(code: String): String? = CODE_TO_FILE[baseCode(code)]
 
+    /**
+     * Comma-separated candidate codes for tinylid to choose among: every base
+     * language the catalog has a model for. tinylid returns the likeliest of these,
+     * so restricting to catalog languages means a detection always maps to a model
+     * we can actually download.
+     */
+    fun detectCandidates(): String = CODE_TO_FILE.keys.joinToString(",")
+
     fun url(file: String): String = MODELS_BASE + file + ".gz"
 }

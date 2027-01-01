@@ -208,6 +208,44 @@ Java_com_wmods_wppenhacer_xposed_features_others_LocalTranscriber_nativeFree(
 #endif
 }
 
+// Detects the spoken language of 16 kHz mono float PCM across a caller-supplied
+// candidate set (comma-separated codes, e.g. the whole model catalog), using the
+// handle's tinylid. Returns the detected code only when tinylid reports speech AND
+// its probability among the candidates is at least minProb; otherwise null. This is
+// used to fetch a missing recognizer model on demand: it needs only tinylid + VAD,
+// not a recognizer model for the detected language.
+JNIEXPORT jstring JNICALL
+Java_com_wmods_wppenhacer_xposed_features_others_LocalTranscriber_nativeDetect(
+        JNIEnv *env, jclass, jlong handle, jfloatArray pcm, jstring candidates, jfloat minProb) {
+#ifdef HAVE_TINYASR
+    auto *h = reinterpret_cast<LocalAsr *>(handle);
+    if (h == nullptr || h->lid == nullptr || pcm == nullptr) return nullptr;
+
+    jsize total = env->GetArrayLength(pcm);
+    jfloat *samples = env->GetFloatArrayElements(pcm, nullptr);
+    if (samples == nullptr) return nullptr;
+
+    const char *cands = (candidates != nullptr) ? env->GetStringUTFChars(candidates, nullptr) : nullptr;
+    char detected[32] = {0};
+    float p = 0.f;
+    int r = tinylid_detect(h->lid, samples, (size_t) total,
+                           (cands != nullptr && cands[0] != '\0') ? cands : nullptr,
+                           detected, sizeof detected, &p);
+    if (cands != nullptr) env->ReleaseStringUTFChars(candidates, cands);
+    env->ReleaseFloatArrayElements(pcm, samples, JNI_ABORT);
+
+    if (r == 1 && detected[0] != '\0' && p >= minProb) {
+        LOGI("nativeDetect picked '%s' (p=%.2f)", detected, p);
+        return env->NewStringUTF(detected);
+    }
+    LOGI("nativeDetect: r=%d p=%.2f below min %.2f (no fetch)", r, p, minProb);
+    return nullptr;
+#else
+    (void) env; (void) handle; (void) pcm; (void) candidates; (void) minProb;
+    return nullptr;
+#endif
+}
+
 // Transcribes a whole recording given as 16 kHz mono float PCM in [-1, 1].
 // Returns the newline-separated JSON pieces produced by tinyasr_file_next
 // (each a JSON array of {"text","start","end"}); the Java side parses and joins

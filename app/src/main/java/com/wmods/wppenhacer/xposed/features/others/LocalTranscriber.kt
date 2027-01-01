@@ -38,6 +38,12 @@ object LocalTranscriber {
     private const val TARGET_SAMPLE_RATE = 16_000
     private const val TIMEOUT_US = 10_000L
 
+    // Minimum tinylid confidence (probability among catalog candidates) before we
+    // auto-fetch a recognizer model for a detected language. Below this we leave the
+    // currently loaded models to handle the note, so noise or an unsupported
+    // language does not trigger a 30+ MB download.
+    private const val DETECT_MIN_PROB = 0.45f
+
     private data class AsrModel(val file: String, val url: String, val required: Boolean)
 
     private const val VAD_FILE = "silero_vad.onnx"
@@ -124,6 +130,18 @@ object LocalTranscriber {
         pcm: FloatArray,
         lang: String,
         beam: Int
+    ): String?
+
+    /**
+     * Runs tinylid over [candidates] and returns the detected base language code
+     * only when its probability is at least [minProb]; null otherwise. Needs only
+     * tinylid + VAD in the handle, not a recognizer model for that language.
+     */
+    private external fun nativeDetect(
+        handle: Long,
+        pcm: FloatArray,
+        candidates: String,
+        minProb: Float
     ): String?
 
     // Cached engine handle; loading the INT4 model is expensive so we keep it.
@@ -259,16 +277,43 @@ object LocalTranscriber {
             val dir = modelDir()
             val vad = File(dir, VAD_FILE)
             if (!vad.isPresent()) return 0L
-            val asrPaths = models
-                .map { File(dir, it.file) }
-                .filter { it.isPresent() }
+            // Load EVERY recognizer model present on disk, not just the currently
+            // selected ones: this picks up languages auto-fetched on demand (and any
+            // kept from earlier sessions) so tinylid can route to them. Sorted for a
+            // stable load order (the order only affects the last-resort fallback).
+            val asrPaths = (dir.listFiles { f -> f.name.endsWith(".tzf") && f.isPresent() }
+                ?: emptyArray())
                 .map { it.absolutePath }
+                .sorted()
             if (asrPaths.isEmpty()) return 0L
             val lid = File(dir, TINYLID_FILE)
             val lidPath = if (lid.isPresent()) lid.absolutePath else ""
             handle = nativeLoad(asrPaths.toTypedArray(), vad.absolutePath, lidPath)
             return handle
         }
+    }
+
+    /**
+     * Phase 2: detect the spoken language across the whole catalog and, if we have
+     * no model for it yet, download that model and drop the handle so the next load
+     * includes it. Needs tinylid present (background-fetched). Blocking (it may
+     * download ~30 MB); call off the main thread. Best-effort: any failure leaves the
+     * currently loaded models to handle the note.
+     */
+    private fun maybeFetchDetectedLanguage(pcm: FloatArray) {
+        val dir = modelDir()
+        if (!File(dir, TINYLID_FILE).isPresent()) return // no detector yet
+        val detected = synchronized(lock) {
+            val h = loadedHandle()
+            if (h == 0L) null
+            else nativeDetect(h, pcm, TinyAsrCatalog.detectCandidates(), DETECT_MIN_PROB)
+        } ?: return
+        val file = TinyAsrCatalog.fileFor(detected) ?: return
+        val dest = File(dir, file)
+        if (dest.isPresent()) return // already have the covering model
+        if (BuildConfig.DEBUG) Log.i(TAG, "auto-detected '$detected'; fetching model $file")
+        downloadGz(TinyAsrCatalog.url(file), dest) // blocking
+        if (dest.isPresent()) release() // reload including the new model next time
     }
 
     /**
@@ -305,6 +350,14 @@ object LocalTranscriber {
         }
         if (BuildConfig.DEBUG) {
             Log.i(TAG, "decoded ${pcm.size} samples (${pcm.size / TARGET_SAMPLE_RATE}s); calling nativeTranscribe")
+        }
+
+        // Phase 2: when the language is not pinned, detect it across the whole
+        // catalog and fetch a model for it if we have none, so any language works
+        // without pre-selecting it. Best-effort; never blocks the result on failure.
+        if (lang.isEmpty()) {
+            runCatching { maybeFetchDetectedLanguage(pcm) }
+                .onFailure { Log.e(TAG, "auto-detect/fetch failed", it) }
         }
 
         // Read the handle INSIDE the lock: the background asset fetch can call
