@@ -378,7 +378,7 @@ object LocalTranscriber {
         }
         val result = parseResult(raw)
         if (BuildConfig.DEBUG) {
-            // Never log the recognized text itself (private) — only its shape.
+            // Never log the recognized text itself (private); only its shape.
             Log.i(TAG, "transcribed ${result.optString("text").length} chars, ${result.optJSONArray("words")?.length() ?: 0} words")
         }
         return result
@@ -442,6 +442,26 @@ object LocalTranscriber {
     // Mirrors AudioOpusConverter's MediaExtractor + MediaCodec pipeline, but
     // downmixes to mono and resamples to 16 kHz float instead of 48 kHz PCM16.
 
+    /**
+     * Growable primitive-float buffer. A multi-minute voice note decodes to
+     * millions of samples at the codec's native rate (usually 48 kHz); holding
+     * them in an ArrayList<Float> boxes each one (~20 bytes + a reference) and
+     * OOMs the process. This stores them unboxed in a FloatArray that doubles.
+     */
+    private class FloatBuf(initialCapacity: Int = 1 shl 16) {
+        var data = FloatArray(initialCapacity.coerceAtLeast(16))
+            private set
+        var size = 0
+            private set
+
+        fun add(v: Float) {
+            if (size == data.size) data = data.copyOf(data.size * 2)
+            data[size++] = v
+        }
+
+        operator fun get(i: Int): Float = data[i]
+    }
+
     private fun decodeToMono16kFloat(filePath: String): FloatArray? {
         val extractor = MediaExtractor()
         var decoder: MediaCodec? = null
@@ -483,7 +503,7 @@ object LocalTranscriber {
             inputFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 1
         var pcmFloat = false
         // Accumulate mono float samples at the decoder's native rate, resample at end.
-        val acc = ArrayList<Float>(TARGET_SAMPLE_RATE * 8)
+        val acc = FloatBuf(TARGET_SAMPLE_RATE * 8)
 
         while (!decoderDone) {
             if (!extractorDone) {
@@ -529,7 +549,7 @@ object LocalTranscriber {
     }
 
     /** Downmix interleaved PCM (16-bit or float) to mono float in [-1,1]. */
-    private fun appendMono(buf: ByteBuffer, channels: Int, pcmFloat: Boolean, out: ArrayList<Float>) {
+    private fun appendMono(buf: ByteBuffer, channels: Int, pcmFloat: Boolean, out: FloatBuf) {
         if (channels < 1) return
         buf.order(ByteOrder.LITTLE_ENDIAN)
         if (pcmFloat) {
@@ -552,7 +572,7 @@ object LocalTranscriber {
     }
 
     /** Linear-interpolation resample from [inRate] to 16 kHz. */
-    private fun resampleToTarget(input: ArrayList<Float>, inRate: Int): FloatArray {
+    private fun resampleToTarget(input: FloatBuf, inRate: Int): FloatArray {
         val n = input.size
         if (n == 0) return FloatArray(0)
         if (inRate == TARGET_SAMPLE_RATE) return FloatArray(n) { input[it] }
