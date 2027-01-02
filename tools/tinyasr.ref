@@ -1,0 +1,4 @@
+# Pinned TinyASR revision (github.com/dkaraush/tinyasr), read by build-tinyasr.ps1.
+# Bump it with tools\update-tinyasr.ps1; that rebuilds the libs and syncs the headers.
+# version 0.2.0
+1aeee83863b9fd795a8b994965d379735dfdab67
