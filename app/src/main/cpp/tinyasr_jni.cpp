@@ -81,15 +81,47 @@ static std::vector<uint8_t> read_file(const char *path) {
     return bytes;
 }
 
-// True if model m lists language `lang` (exact, case-sensitive code like "ru").
-static bool model_has_lang(const tinyasr_models *m, const std::string &lang) {
-    if (lang.empty()) return false;
+// Base of a language code: the part before the first '-' ("en-US" -> "en").
+static std::string base_of(const std::string &code) {
+    auto pos = code.find('-');
+    return pos == std::string::npos ? code : code.substr(0, pos);
+}
+
+// True if model m declares a language whose base equals `base`, so base "en"
+// matches a model listing "en" or one listing "en-US". Case-sensitive on the base.
+static bool model_has_base(const tinyasr_models *m, const std::string &base) {
+    if (base.empty()) return false;
     uint32_t count = tinyasr_lang_count(m);
     for (uint32_t i = 0; i < count; i++) {
         const char *l = tinyasr_lang(m, i);
-        if (l != nullptr && lang == l) return true;
+        if (l != nullptr && base_of(l) == base) return true;
     }
     return false;
+}
+
+// True if EVERY language m declares has base `base`: a model dedicated to one
+// spoken language (e.g. en.tzf = en-US/en-CA/en-GB/en-AU is dedicated to "en").
+static bool model_dedicated_to(const tinyasr_models *m, const std::string &base) {
+    uint32_t count = tinyasr_lang_count(m);
+    if (count == 0) return false;
+    for (uint32_t i = 0; i < count; i++) {
+        const char *l = tinyasr_lang(m, i);
+        if (l == nullptr || base_of(l) != base) return false;
+    }
+    return true;
+}
+
+// The concrete code from model m to recognize `base` in: the first declared code
+// whose base matches (base "en" -> "en-US" for en.tzf, -> "en" for en-ru-uk).
+// Empty if the model does not cover `base`. TinyASR needs an exact declared code,
+// never the bare base, so this is what we hand tinyasr_file_new.
+static std::string concrete_code(const tinyasr_models *m, const std::string &base) {
+    uint32_t count = tinyasr_lang_count(m);
+    for (uint32_t i = 0; i < count; i++) {
+        const char *l = tinyasr_lang(m, i);
+        if (l != nullptr && base_of(l) == base) return l;
+    }
+    return "";
 }
 
 // The union of all models' languages joined as tinylid candidates, deduped and in
@@ -114,11 +146,41 @@ static std::string union_languages(const std::vector<tinyasr_models *> &models) 
     return cands;
 }
 
-// First model (in load order) that covers `lang`, or nullptr if none do.
-static tinyasr_models *pick_model(const std::vector<tinyasr_models *> &models,
-                                  const std::string &lang) {
-    for (auto *m : models) if (model_has_lang(m, lang)) return m;
-    return nullptr;
+// Choose the best model for spoken language `base`. Among models that cover it,
+// one dedicated to that language (e.g. the English-only en.tzf) wins over a
+// multilingual one (en-ru-uk), independent of .tzf load order; otherwise the first
+// covering model in load order. nullptr if none cover it.
+static tinyasr_models *pick_model_base(const std::vector<tinyasr_models *> &models,
+                                       const std::string &base) {
+    tinyasr_models *any = nullptr;
+    for (auto *m : models) {
+        if (!model_has_base(m, base)) continue;
+        if (model_dedicated_to(m, base)) return m;
+        if (any == nullptr) any = m;
+    }
+    return any;
+}
+
+// Like union_languages but reduced to distinct BASE codes (en-US -> en), so the
+// tinylid candidate set stays base-coded whatever regional variants a model lists.
+static std::string union_base_languages(const std::vector<tinyasr_models *> &models) {
+    std::string cands;
+    std::vector<std::string> seen;
+    for (const auto *m : models) {
+        uint32_t count = tinyasr_lang_count(m);
+        for (uint32_t i = 0; i < count; i++) {
+            const char *l = tinyasr_lang(m, i);
+            if (l == nullptr || l[0] == '\0') continue;
+            std::string s = base_of(l);
+            bool dup = false;
+            for (const auto &p : seen) if (p == s) { dup = true; break; }
+            if (dup) continue;
+            seen.push_back(s);
+            if (!cands.empty()) cands.push_back(',');
+            cands += s;
+        }
+    }
+    return cands;
 }
 #endif
 
@@ -267,7 +329,7 @@ Java_com_wmods_wppenhacer_xposed_features_others_LocalTranscriber_nativeTranscri
     if (lang != nullptr) env->ReleaseStringUTFChars(lang, langStr);
 
     if (chosen.empty()) {
-        std::string cands = union_languages(h->asr);
+        std::string cands = union_base_languages(h->asr);
         char detected[32] = {0};
         float p = 0.f;
         if (h->lid != nullptr && samples != nullptr &&
@@ -279,22 +341,29 @@ Java_com_wmods_wppenhacer_xposed_features_others_LocalTranscriber_nativeTranscri
         }
     }
 
-    // Route to the model that covers the chosen language. If the language is still
-    // unknown or no model covers it, fall back to the first model's first language.
-    tinyasr_models *models = pick_model(h->asr, chosen);
-    if (models == nullptr) {
+    // Route to the model that covers the chosen language, matched by base code so a
+    // model that only lists regional variants (en.tzf = en-US/en-CA/...) still serves
+    // a base detection ("en"), and a model dedicated to that language wins over a
+    // multilingual one. Recognize with the concrete code that model declares. If the
+    // language is unknown or no model covers it, fall back to the first model's first.
+    std::string base = base_of(chosen);
+    tinyasr_models *models = pick_model_base(h->asr, base);
+    std::string recog = (models != nullptr) ? concrete_code(models, base) : "";
+    if (models == nullptr || recog.empty()) {
         models = h->asr.front();
         const char *first = tinyasr_lang(models, 0);
-        std::string fb = (first != nullptr && first[0] != '\0') ? first : "en";
+        recog = (first != nullptr && first[0] != '\0') ? first : "en";
         LOGI("no model for '%s'; falling back to '%s'",
-             chosen.empty() ? "?" : chosen.c_str(), fb.c_str());
-        chosen = fb;
+             base.empty() ? "?" : base.c_str(), recog.c_str());
     }
 
+    LOGI("recognizing '%s' with a model of %u language(s)", recog.c_str(),
+         tinyasr_lang_count(models));
+
     char err[512] = {0};
-    tinyasr_file *file = tinyasr_file_new(models, chosen.c_str(), (uint32_t) beam, err, sizeof err);
+    tinyasr_file *file = tinyasr_file_new(models, recog.c_str(), (uint32_t) beam, err, sizeof err);
     if (file == nullptr) {
-        LOGE("tinyasr_file_new('%s') failed: %s", chosen.c_str(), err);
+        LOGE("tinyasr_file_new('%s') failed: %s", recog.c_str(), err);
         env->ReleaseFloatArrayElements(pcm, samples, JNI_ABORT);
         return nullptr;
     }

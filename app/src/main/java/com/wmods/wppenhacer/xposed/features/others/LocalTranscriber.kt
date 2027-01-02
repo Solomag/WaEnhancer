@@ -18,6 +18,7 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.ShortBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.GZIPInputStream
 import kotlin.math.min
 
@@ -232,8 +233,17 @@ object LocalTranscriber {
 
     private fun downloadGz(url: String, dest: File) {
         if (dest.exists() && dest.length() > 0) return
-        val tmp = File(dest.parentFile, dest.name + ".part")
-        if (tmp.exists()) tmp.delete()
+        downloadGzForce(url, dest)
+    }
+
+    /**
+     * Download and gunzip [url] into [dest], overwriting any existing file. Writes to
+     * a unique temp and renames over [dest] only on success, so a failed download never
+     * destroys a model already on disk, and two concurrent downloads of the same file
+     * cannot clobber each other's temp (Utils.executor is a thread pool).
+     */
+    private fun downloadGzForce(url: String, dest: File) {
+        val tmp = File(dest.parentFile, dest.name + "." + System.nanoTime() + ".part")
         var conn: HttpURLConnection? = null
         try {
             conn = (URL(url).openConnection() as HttpURLConnection).apply {
@@ -251,10 +261,10 @@ object LocalTranscriber {
             }
             if (!tmp.renameTo(dest)) {
                 tmp.copyTo(dest, overwrite = true)
-                tmp.delete()
             }
         } finally {
             conn?.disconnect()
+            if (tmp.exists()) tmp.delete()
         }
     }
 
@@ -316,6 +326,133 @@ object LocalTranscriber {
         if (dest.isPresent()) release() // reload including the new model next time
     }
 
+    // --- Model update check ------------------------------------------------
+    // Keeps the downloaded recognizer models current with upstream (dkaraush/tinyasr
+    // via the TelegramMessenger/TinyASR HF mirror) without shipping a new APK. The
+    // MODELS can refresh at runtime, but the ENGINE (libtinyasr_jni.so) cannot, so a
+    // model whose required version exceeds this build's ENGINE_VERSION is never pulled;
+    // only a new APK can carry a newer engine. A content change is detected by the
+    // file's upstream ETag (HF serves a content hash): the first time a model's ETag is
+    // seen it is only adopted, never re-downloaded, so just genuine later changes cost
+    // bandwidth. Runs at most once per process and no more often than weekly, entirely
+    // best-effort and off the transcription path.
+
+    private const val CHECK_INTERVAL_MS = 7L * 24 * 60 * 60 * 1000
+
+    private val updateCheckStarted = AtomicBoolean(false)
+
+    private fun stateFile() = File(modelDir(), "update_state.json")
+
+    private fun loadState(): JSONObject =
+        runCatching { JSONObject(stateFile().readText()) }.getOrElse { JSONObject() }
+
+    private fun saveState(s: JSONObject) {
+        runCatching { stateFile().writeText(s.toString()) }
+    }
+
+    /** Upstream content ETag of [url] (HF's X-Linked-ETag, a content hash), or null. */
+    private fun fetchEtag(url: String): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 15_000
+                instanceFollowRedirects = false
+                requestMethod = "HEAD"
+            }
+            conn.responseCode
+            conn.getHeaderField("X-Linked-ETag") ?: conn.getHeaderField("ETag")
+        } catch (e: Throwable) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    /** Parse upstream models.json into file name -> (gz url, required engine version). */
+    private fun fetchManifest(): Map<String, Pair<String, Int>>? {
+        var conn: HttpURLConnection? = null
+        val text = try {
+            conn = (URL(TinyAsrCatalog.MODELS_JSON_URL).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 15_000
+                readTimeout = 30_000
+                requestMethod = "GET"
+            }
+            if (conn.responseCode != HttpURLConnection.HTTP_OK) return null
+            conn.inputStream.bufferedReader().use { it.readText() }
+        } catch (e: Throwable) {
+            return null
+        } finally {
+            conn?.disconnect()
+        }
+        val arr = runCatching { JSONArray(text) }.getOrNull() ?: return null
+        val out = HashMap<String, Pair<String, Int>>()
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val url = o.optString("model")
+            // Only trust gzip model files on the same HF mirror downloadGz expects, so
+            // a manifest change cannot point us at another host or a non-gzip payload.
+            if (!url.startsWith(TinyAsrCatalog.MODELS_BASE) || !url.endsWith(".gz")) continue
+            out[TinyAsrCatalog.fileFromUrl(url)] = url to o.optInt("version", 10)
+        }
+        return out
+    }
+
+    /**
+     * Kick a throttled, background model-update check. Cheap and safe to call on every
+     * transcription: runs at most once per process and skips if it ran in the last week.
+     * Never blocks the caller.
+     */
+    fun maybeCheckForModelUpdates() {
+        if (!updateCheckStarted.compareAndSet(false, true)) return
+        Utils.executor.execute {
+            runCatching {
+                val last = loadState().optLong("lastCheck", 0L)
+                if (System.currentTimeMillis() - last >= CHECK_INTERVAL_MS) checkAndUpdateModels()
+            }.onFailure { Log.e(TAG, "model update check failed", it) }
+        }
+    }
+
+    /**
+     * Compare every managed model present on disk against upstream and re-download the
+     * ones whose content changed, as long as this build's engine can still read them.
+     * Blocking; only ever called on [Utils.executor]. Best-effort.
+     */
+    private fun checkAndUpdateModels() {
+        val dir = modelDir()
+        val manifest = fetchManifest() ?: return
+        val present = (dir.listFiles() ?: emptyArray())
+            .filter { it.isPresent() }.map { it.name }.toSet()
+        val state = loadState()
+        val etags = state.optJSONObject("etags") ?: JSONObject()
+        var filesChanged = false
+        for ((file, info) in manifest) {
+            if (file !in present) continue
+            val (url, version) = info
+            if (version > TinyAsrCatalog.ENGINE_VERSION) continue // only a new APK can read it
+            val remote = fetchEtag(url) ?: continue
+            val known = etags.optString(file, "")
+            if (known.isEmpty()) {
+                etags.put(file, remote) // first sighting: adopt, do not re-download
+                continue
+            }
+            if (known == remote) continue
+            val dest = File(dir, file)
+            if (BuildConfig.DEBUG) Log.i(TAG, "model $file changed upstream; refreshing")
+            // Overwrite in place via a temp+rename: the live model survives a failed
+            // download, so a transient error never leaves the user with no model.
+            runCatching {
+                downloadGzForce(url, dest)
+            }.onSuccess {
+                if (dest.isPresent()) { etags.put(file, remote); filesChanged = true }
+            }.onFailure { Log.e(TAG, "refresh of $file failed", it) }
+        }
+        state.put("etags", etags)
+        state.put("lastCheck", System.currentTimeMillis())
+        saveState(state)
+        if (filesChanged) release() // reload with the refreshed model(s) next time
+    }
+
     /**
      * Transcribes a WhatsApp voice note.
      *
@@ -335,6 +472,7 @@ object LocalTranscriber {
             Log.e(TAG, "models not ready")
             return null
         }
+        maybeCheckForModelUpdates() // throttled, background; keeps models current
         if (loadedHandle() == 0L) {
             Log.e(TAG, "failed to load model")
             return null

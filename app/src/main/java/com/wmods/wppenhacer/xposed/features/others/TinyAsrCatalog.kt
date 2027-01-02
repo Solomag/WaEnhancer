@@ -4,10 +4,12 @@ package com.wmods.wppenhacer.xposed.features.others
  * Static catalog of the TinyASR speech models (github.com/dkaraush/tinyasr,
  * models hosted on huggingface.co/TelegramMessenger/TinyASR).
  *
- * Mirrors models.json (library/model version 10): each recognizer file serves a
- * group of languages. We key by BASE language code (the part before the first
- * '-'), because that is what a language picker and tinylid work with; script or
- * region variants (sr-Latn, zh-Hant, ar-EG, ...) resolve to the same file.
+ * Mirrors models.json (library/model version 11, TZF8): each recognizer file
+ * serves a group of languages. We key by BASE language code (the part before the
+ * first '-'), because that is what a language picker and tinylid work with; script
+ * or region variants (sr-Latn, zh-Hant, ar-EG, ...) resolve to the same file.
+ * English uses the dedicated en.tzf model (v11, ~25% fewer errors than the old
+ * trilingual en-ru-uk.tzf, which now serves only ru/uk).
  *
  * Kept as a plain object with no native dependency so the settings UI can list
  * the languages without loading libtinyasr_jni.so. [LocalTranscriber] uses it to
@@ -18,12 +20,33 @@ object TinyAsrCatalog {
     const val MODELS_BASE =
         "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/"
 
+    /**
+     * Version of the TinyASR engine (libtinyasr_jni.so) this APK was built with,
+     * i.e. tinyasr_version(). A model file declares the minimum engine version it
+     * needs (models.json "version"); the update checker never offers a model newer
+     * than this, because only a new APK can carry a newer engine. Bump this when
+     * tools/build-tinyasr.ps1 is rerun against a newer TinyASR release.
+     */
+    const val ENGINE_VERSION = 11
+
+    /**
+     * Upstream manifest: the authoritative list of models and the engine version
+     * each one needs. Read by [LocalTranscriber]'s model-update check. Served from
+     * the TinyASR repo so it tracks the engine we build from.
+     */
+    const val MODELS_JSON_URL =
+        "https://raw.githubusercontent.com/dkaraush/tinyasr/main/models.json"
+
+    /** ".../models/en.tzf.gz" -> "en.tzf" (the unpacked file name we store on disk). */
+    fun fileFromUrl(url: String): String = url.substringAfterLast('/').removeSuffix(".gz")
+
     /** Base language code -> recognizer file name (unpacked .tzf). */
     val CODE_TO_FILE: Map<String, String> = buildMap {
         fun group(file: String, vararg codes: String) {
             for (c in codes) put(c, file)
         }
-        group("en-ru-uk.tzf", "en", "ru", "uk")
+        group("en.tzf", "en")
+        group("en-ru-uk.tzf", "ru", "uk")
         group("en-es-it-pt.tzf", "es", "it", "pt")
         group("fr-de.tzf", "fr", "de")
         group("pl-cs-sk.tzf", "pl", "cs", "sk")
